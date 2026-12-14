@@ -16,6 +16,10 @@ An unofficial JarvisAI provider: Responses models, multiple accounts, wallet and
 
 ## 安装 / Installation
 
+当前请使用 GitHub 安装。npm 发布需完成发布账号的 2FA 验证；包上线前 npm 安装命令不可用。
+
+Install from GitHub for now. npm publication awaits publisher 2FA verification; npm installation is unavailable until that succeeds.
+
 0.2.0 为预览版：离线检查通过，多账号和自动创建 Key 的真实账号验收仍待完成。市场搜索取决于 Magpie 社区收录。
 
 0.2.0 is a preview: offline checks pass, while live acceptance of multiple accounts and automatic key creation remains pending. Market search requires Magpie community listing.
