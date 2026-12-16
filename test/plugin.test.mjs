@@ -10,8 +10,12 @@ import { createStore } from '../lib/state.mjs';
 const ledgerPath = (directory, uid = '42') => join(directory, 'jarvisai-plugin', 'accounts', createHash('sha256').update(uid).digest('hex') + '.json');
 
 const ORIGIN = 'https://jarvisai.to';
+// 站点日按北京时间实时计算，避免写死日期过期。 / Site day in Beijing time, never a stale literal.
+const siteDay = (offset = 0) => new Date(Date.now() + 8 * 3600000 + offset * 86400000).toISOString().slice(0, 10).replaceAll('-', '');
+const TODAY = siteDay();
+const TOMORROW = siteDay(1);
 const fixtureAuth = () => ({ type: 'oauth', access: 'fixture-api-key', panelToken: 'fixture-panel-token', refresh: 'fixture-refresh-token', accountId: '42', uid: '42', expires: 1893456000000 });
-const fixtureStatus = () => ({ user: { id: 42, banned: false }, checkin: { today: '20261214', done: false, amount: 340, streak: 2 }, astra: { cap: 100, used: 25, left: 75 } });
+const fixtureStatus = () => ({ user: { id: 42, banned: false }, checkin: { today: TODAY, done: false, amount: 340, streak: 2 }, astra: { cap: 100, used: 25, left: 75 } });
 
 async function setup(context, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'jarvis-test-'));
@@ -135,7 +139,7 @@ test('concurrent hosts cannot both submit check-in', async (context) => {
 test('a new site day permits one new claim', async (context) => {
   const env = await setup(context);
   await env.plugin.auth.checkin(env.getAuth);
-  env.state.status.checkin = { ...env.state.status.checkin, today: '20261215', done: false };
+  env.state.status.checkin = { ...env.state.status.checkin, today: TOMORROW, done: false };
   await env.plugin.auth.checkin(env.getAuth);
   assert.equal(env.state.claims, 2);
 });
@@ -155,7 +159,7 @@ test('a second verified account has an independent daily ledger', async (context
   env.state.status.checkin.done = false;
   assert.equal((await env.plugin.auth.checkin(env.getAuth)).outcome, 'claimed');
   assert.equal(env.state.claims, 2);
-  for (const uid of ['42', '43']) assert.equal(JSON.parse(await readFile(ledgerPath(env.directory, uid), 'utf8')).attempts['20261214'].state, 'done');
+  for (const uid of ['42', '43']) assert.equal(JSON.parse(await readFile(ledgerPath(env.directory, uid), 'utf8')).attempts[TODAY].state, 'done');
 });
 
 test('banned accounts and API-key-only accounts cannot check in', async (context) => {
@@ -396,7 +400,7 @@ test('legacy uncertain attempts migrate to their original account only', async (
   const env = await setup(context);
   const root = join(env.directory, 'jarvisai-plugin');
   await mkdir(root, { recursive: true });
-  const legacy = { version: 1, accountHash: createHash('sha256').update('42').digest('hex'), attempts: { '20261214': { state: 'uncertain' } } };
+  const legacy = { version: 1, accountHash: createHash('sha256').update('42').digest('hex'), attempts: { [TODAY]: { state: 'uncertain' } } };
   const original = JSON.stringify(legacy);
   await writeFile(join(root, 'state.json'), original);
   assert.equal((await env.plugin.auth.checkin(env.getAuth)).outcome, 'failed');
@@ -407,7 +411,7 @@ test('legacy uncertain attempts migrate to their original account only', async (
   assert.equal(env.state.claims, 1);
   assert.equal(await readFile(join(root, 'state.json'), 'utf8'), original);
   const migrated = JSON.parse(await readFile(ledgerPath(env.directory), 'utf8'));
-  assert.equal(migrated.attempts['20261214'].state, 'uncertain');
+  assert.equal(migrated.attempts[TODAY].state, 'uncertain');
 });
 
 test('one account lock cannot block another account ledger', async (context) => {
@@ -420,7 +424,7 @@ test('one account lock cannot block another account ledger', async (context) => 
   const task = store.transaction('42', async () => { started(); await hold; });
   await ready;
   try {
-    await store.transaction('43', async (state, save) => { state.attempts['20261214'] = { state: 'done' }; await save(); });
+    await store.transaction('43', async (state, save) => { state.attempts[TODAY] = { state: 'done' }; await save(); });
     await assert.rejects(() => store.transaction('42', async () => {}));
   } finally { release(); await task; }
 });
