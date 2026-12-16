@@ -52,6 +52,17 @@ async function setup(context, options = {}) {
       const page = new URL(url).searchParams.get('page');
       return Response.json({ code: 0, data: state.keyPages?.[page] ?? state.keys ?? { items: [{ id: 1, key: 'sk-fixture-existing', status: 'active', group_id: 1 }], total: 1, pages: 1 } });
     }
+    const box = path.match(/^\/perks\/api\/open\/([0-9]+)$/);
+    if (box) {
+      assert.equal(init.method, 'POST');
+      const tier = Number(box[1]);
+      (state.opens ??= []).push(tier);
+      if (state.failOpen) return Response.json({ error: 'fixture open rejected' }, { status: 400 });
+      state.status.boxes ??= {};
+      const before = state.status.boxes[tier] ?? 0;
+      state.status.boxes[tier] = Math.max(0, before - 1);
+      return Response.json({ amount: tier * 10, rarity: tier === 3 ? 'legend' : 'normal', left: state.stuckLeft ? before : Math.max(0, before - 1) });
+    }
     if (path === '/perks/api/status') return Response.json(state.status);
     if (path === '/perks/api/checkin') {
       state.claims++;
@@ -498,8 +509,8 @@ test('the declared Magpie switch controls check-in in the real host path', async
   let enabled = false;
   env.input.magpie = { option(provider, key) {
     assert.equal(provider, 'jarvisai-to');
-    assert.equal(key, 'auto-checkin');
-    return enabled;
+    assert.ok(['auto-checkin', 'auto-open-boxes'].includes(key));
+    return key === 'auto-checkin' ? enabled : undefined;
   } };
   const plugin = await env.reload();
   assert.equal((await plugin.auth.checkin(env.getAuth)).outcome, 'inactive');
@@ -559,4 +570,92 @@ for (const scenario of ['masked', 'paginated']) test('automatic key selection re
   assert.equal(result.type, 'failed');
   assert.ok(!result.error.includes(first.key));
   assert.ok(env.state.calls.every(call => call.method === 'GET'));
+});
+
+test('held supply boxes are opened after a claim and add to the credit', async (context) => {
+  const env = await setup(context);
+  env.state.status.boxes = { 1: 2, 3: 1 };
+  const result = await env.plugin.auth.checkin(env.getAuth);
+  assert.equal(result.outcome, 'claimed');
+  assert.deepEqual(env.state.opens, [1, 1, 3]);
+  assert.equal(result.credit, 390);
+  assert.match(result.message, /开箱 3 个/);
+  assert.match(result.message, /1 个传说/);
+  assert.ok(env.state.calls.filter(call => call.path.startsWith('/perks/api/open/')).every(call => call.authorization === 'Bearer fixture-panel-token'));
+});
+
+test('boxes are still opened when the check-in itself fails', async (context) => {
+  const env = await setup(context);
+  env.state.failClaim = true;
+  env.state.status.boxes = { 2: 1 };
+  const result = await env.plugin.auth.checkin(env.getAuth);
+  assert.equal(result.outcome, 'failed');
+  assert.deepEqual(env.state.opens, [2]);
+  assert.match(result.message, /开箱 1 个/);
+  assert.ok(!result.message.includes('fixture-panel-token'));
+});
+
+test('boxes are opened on a day already checked in', async (context) => {
+  const env = await setup(context);
+  env.state.status.checkin.done = true;
+  env.state.status.boxes = { 1: 1 };
+  const result = await env.plugin.auth.checkin(env.getAuth);
+  assert.equal(result.outcome, 'done');
+  assert.equal(env.state.claims, 0);
+  assert.deepEqual(env.state.opens, [1]);
+});
+
+test('the box switch turned off never opens a box', async (context) => {
+  const env = await setup(context, { autoOpenBoxes: false });
+  env.state.status.boxes = { 1: 3 };
+  assert.equal((await env.plugin.auth.checkin(env.getAuth)).outcome, 'claimed');
+  assert.equal(env.state.opens, undefined);
+});
+
+test('the Magpie option turns box opening off', async (context) => {
+  const env = await setup(context);
+  env.input.magpie = { option: (_provider, key) => key === 'auto-checkin' ? true : key === 'auto-open-boxes' ? false : undefined };
+  const plugin = await env.reload();
+  env.state.status.boxes = { 1: 1 };
+  await plugin.auth.checkin(env.getAuth);
+  assert.equal(env.state.opens, undefined);
+});
+
+test('one run opens at most 30 boxes', async (context) => {
+  const env = await setup(context);
+  env.state.status.boxes = { 1: 50 };
+  await env.plugin.auth.checkin(env.getAuth);
+  assert.equal(env.state.opens.length, 30);
+});
+
+test('a rejected open stops the run without inventing credit', async (context) => {
+  const env = await setup(context);
+  env.state.failOpen = true;
+  env.state.status.boxes = { 1: 3, 2: 2 };
+  const result = await env.plugin.auth.checkin(env.getAuth);
+  assert.equal(env.state.opens.length, 1);
+  assert.equal(result.credit, 340);
+  assert.match(result.message, /开箱中止/);
+});
+
+test('a non-decreasing upstream box count cannot loop forever', async (context) => {
+  const env = await setup(context);
+  env.state.stuckLeft = true;
+  env.state.status.boxes = { 1: 2 };
+  await env.plugin.auth.checkin(env.getAuth);
+  assert.equal(env.state.opens.length, 2);
+});
+
+test('usage lists held supply boxes', async (context) => {
+  const env = await setup(context);
+  env.state.status.boxes = { 1: 1, 2: 0, 3: 2 };
+  const result = await env.plugin.auth.usage(env.getAuth);
+  assert.equal(result.windows.find(window => window.name === '补给箱').display, 'Mark I ×1 · Mark III ×2');
+});
+
+test('the box option is declared on by default', async () => {
+  const plugin = await JarvisPlugin();
+  const option = plugin.auth.options.find(item => item.key === 'auto-open-boxes');
+  assert.equal(option.default, true);
+  assert.match(option.descriptions.zh, /30/);
 });

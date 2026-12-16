@@ -1,5 +1,12 @@
 # 变更记录 / Changelog
 
+## 0.3.0 — 2026-12-16
+
+- 新增“签到后自动开补给箱”（默认开）：签到成功、失败或当天已签到后都会打开已有补给箱，每次最多 30 个，出错即停、不重试；开箱额度计入签到回执。
+- New “Open supply boxes after daily check-in” (on by default): after any check-in outcome, opens held boxes, at most 30 per run, stopping at the first error without retrying; box credit is added to the check-in receipt.
+- 额度页显示持有的补给箱数量。 / Usage lists held supply boxes.
+- 测试改为按北京时间实时计算站点日，修复写死日期过期导致的 2 个失败。 / Tests compute the site day at run time, fixing two failures from a stale hard-coded date.
+
 ## 0.2.0 — 2026-12-14 预览 / Preview
 
 本版尚未完成真实第二账号和自动创建 Key 验收。 / Live second-account and key-creation acceptance is pending.

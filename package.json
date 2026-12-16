@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-jarvisai",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "JarvisAI Responses provider for Magpie with multiple accounts, allowance, token renewal, daily check-in and existing-key reuse or creation at sign-in.",
   "type": "module",
   "main": "./index.mjs",

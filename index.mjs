@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { createSession, request, refresh, validateStatus, resolveApiKey, apiKey, panelToken, refreshToken, cacheKey, identity, number, describe, SiteError, ORIGIN, PROVIDER } from './lib/client.mjs';
+import { createSession, request, refresh, validateStatus, resolveApiKey, apiKey, panelToken, refreshToken, cacheKey, identity, number, describe, SiteError, ORIGIN, PROVIDER, BOX_TIERS, MAX_BOXES, boxCounts, openBoxes } from './lib/client.mjs';
 import { createStore, nextReset } from './lib/state.mjs';
 
 const ICON = 'data:image/png;base64,' + readFileSync(new URL('./icon.png', import.meta.url)).toString('base64');
@@ -21,7 +21,23 @@ function usageValue(profile, status, profileFailed) {
   if (cap !== undefined && used !== undefined && left !== undefined) windows.push({ name: 'Astra 今日额度', amount: used, limit: cap, used: cap > 0 ? used / cap * 100 : 100, unit: 'USD', models: ['gpt-6-astra', 'gpt-6.3-astra'], resetsAt: nextReset(status.checkin.today), free: true, display: '$' + left.toFixed(2) + ' / $' + cap.toFixed(2) + ' 剩余' });
   else windows.push({ name: 'Astra 今日额度', aside: true, display: '上游未提供可识别的 Astra 额度' });
   windows.push({ name: '每日签到', aside: true, display: status.checkin.done ? '今天已签到' : '今天尚未签到', resetsAt: nextReset(status.checkin.today) });
+  const boxes = boxCounts(status);
+  const held = BOX_TIERS.filter(tier => boxes[tier] > 0).map(tier => TIER_NAMES[tier] + ' ×' + boxes[tier]);
+  if (held.length) windows.push({ name: '补给箱', aside: true, display: held.join(' · ') });
   return { ...(balance !== undefined ? { balance: '$' + balance.toFixed(2) } : {}), windows };
+}
+
+const TIER_NAMES = { 1: 'Mark I', 2: 'Mark II', 3: 'Mark III' };
+
+function describeBoxes(opened, total, error) {
+  const parts = [];
+  if (opened.length) {
+    const legends = opened.filter(item => item.rarity === 'legend').length;
+    const tiers = BOX_TIERS.map(tier => [tier, opened.filter(item => item.tier === tier).length]).filter(([, count]) => count).map(([tier, count]) => TIER_NAMES[tier] + ' ×' + count);
+    parts.push('开箱 ' + opened.length + ' 个（' + tiers.join('、') + '），共 $' + total.toFixed(2) + (legends ? '，含 ' + legends + ' 个传说' : ''));
+  }
+  if (error) parts.push('开箱中止：' + describe(error));
+  return parts.join('；');
 }
 
 function failure(error) {
@@ -35,8 +51,50 @@ export default async function JarvisAIPlugin(input = {}, options = {}) {
   const cachedUsage = new Map();
   const invalidate = auth => { for (const [key, entry] of cachedUsage) if (entry.uid === identity(auth)) cachedUsage.delete(key); };
   const autoCheckin = () => typeof input.magpie?.option === 'function' ? input.magpie.option(PROVIDER, 'auto-checkin') === true : options.autoCheckin === true;
+  const autoOpenBoxes = () => typeof input.magpie?.option === 'function' ? input.magpie.option(PROVIDER, 'auto-open-boxes') !== false : options.autoOpenBoxes !== false;
   const autoCreateKey = () => typeof input.magpie?.option === 'function' ? input.magpie.option(PROVIDER, 'auto-create-key') !== false : options.autoCreateKey !== false;
   async function readStatus(session) { return validateStatus(await session.read('/perks/api/status'), session.auth); }
+
+  // 每账号每站点日最多提交一次签到。调用者持有账号锁。 / One claim per site day, under the account lock.
+  async function claimToday(session, status, state, save) {
+    const day = status.checkin.today;
+    if (status.checkin.done) {
+      state.attempts[day] = { state: 'done' };
+      await save();
+      invalidate(session.auth);
+      return { outcome: 'done', message: '贾维斯网页确认今天已签到。' };
+    }
+    if (state.attempts[day]) return { outcome: 'failed', message: '今天已提交过一次签到；暂未从网页确认，不再重复提交。' };
+    state.attempts[day] = { state: 'pending' };
+    await save();
+    try {
+      const result = await session.claim();
+      const amount = number(result?.amount);
+      const streak = number(result?.streak);
+      if (amount === undefined || streak === undefined || !Number.isSafeInteger(streak)) throw new SiteError('签到回执缺少有效的奖励或连签天数；需在网页确认。');
+      state.attempts[day] = { state: 'done' };
+      await save();
+      invalidate(session.auth);
+      return { outcome: 'claimed', credit: amount, streak, message: amount === 0 && result.capped === true ? '签到已记录，签到额度已到上限，本次没有增加余额。' : '签到成功，获得 $' + amount + '，连续 ' + streak + ' 天。' };
+    } catch (error) {
+      state.attempts[day] = { state: 'uncertain' };
+      await save();
+      invalidate(session.auth);
+      return failure(error);
+    }
+  }
+
+  // 签到结果之后打开已有补给箱；签到失败也照开。 / Open held boxes after any check-in outcome.
+  async function withBoxes(session, status, result) {
+    const counts = boxCounts(status);
+    if (!BOX_TIERS.some(tier => counts[tier] > 0)) return result;
+    const { opened, total, error } = await openBoxes(session, counts);
+    invalidate(session.auth);
+    const note = describeBoxes(opened, total, error);
+    if (!note) return result;
+    const credit = Number(((result.credit ?? 0) + total).toFixed(2));
+    return { ...result, ...(credit > 0 ? { credit } : {}), message: [result.message, note].filter(Boolean).join('；').slice(0, 300) };
+  }
 
   return {
     config: async config => {
@@ -49,6 +107,7 @@ export default async function JarvisAIPlugin(input = {}, options = {}) {
       options: [
         { key: 'auto-checkin', label: 'Automatic daily check-in per account', labels: { zh: '各账号每日自动签到' }, description: 'Each account submits at most once per site day. Also enable provider check-in in Magpie.', descriptions: { zh: '每个账号每天最多提交一次；同时需要在 Magpie 开启该供应商的每日签到。' }, default: false },
         { key: 'auto-create-key', label: 'Create a key during sign-in if none is usable', labels: { zh: '登录时无可用 Key 则创建' }, description: 'Reuse existing keys first; may create one key in the selected OpenAI group during sign-in only.', descriptions: { zh: '优先复用已有 Key；只在登录时为目标 OpenAI 分组创建一把，不改绑、不删除。' }, default: true },
+        { key: 'auto-open-boxes', label: 'Open supply boxes after daily check-in', labels: { zh: '签到后自动开补给箱' }, description: 'After each check-in attempt, even a failed one, open the boxes the account already holds, at most ' + MAX_BOXES + ' per run. Needs daily check-in on and a web session. Credit is final.', descriptions: { zh: '每次签到后（签到失败也会）打开账号已有的补给箱，每次最多 ' + MAX_BOXES + ' 个；需开启每日自动签到并导入网页会话。开出的额度直接入账，不可撤回。' }, default: true },
       ],
       methods: [
         { type: 'api', label: 'JarvisAI API key（仅调用模型）', placeholder: 'sk-…' },
@@ -137,31 +196,8 @@ export default async function JarvisAIPlugin(input = {}, options = {}) {
           const status = await readStatus(session);
           if (status.user.banned === true) return { outcome: 'ineligible', message: '贾维斯显示账号已停用。' };
           return await store.transaction(String(status.user.id), async (state, save) => {
-            const day = status.checkin.today;
-            if (status.checkin.done) {
-              state.attempts[day] = { state: 'done' };
-              await save();
-              invalidate(session.auth);
-              return { outcome: 'done', message: '贾维斯网页确认今天已签到。' };
-            }
-            if (state.attempts[day]) return { outcome: 'failed', message: '今天已提交过一次签到；暂未从网页确认，不再重复提交。' };
-            state.attempts[day] = { state: 'pending' };
-            await save();
-            try {
-              const result = await session.claim();
-              const amount = number(result?.amount);
-              const streak = number(result?.streak);
-              if (amount === undefined || streak === undefined || !Number.isSafeInteger(streak)) throw new SiteError('签到回执缺少有效的奖励或连签天数；需在网页确认。');
-              state.attempts[day] = { state: 'done' };
-              await save();
-              invalidate(session.auth);
-              return { outcome: 'claimed', credit: amount, streak, message: amount === 0 && result.capped === true ? '签到已记录，签到额度已到上限，本次没有增加余额。' : '签到成功，获得 $' + amount + '，连续 ' + streak + ' 天。' };
-            } catch (error) {
-              state.attempts[day] = { state: 'uncertain' };
-              await save();
-              invalidate(session.auth);
-              return failure(error);
-            }
+            const result = await claimToday(session, status, state, save);
+            return autoOpenBoxes() ? await withBoxes(session, status, result) : result;
           });
         } catch (error) { return failure(error); }
       },
